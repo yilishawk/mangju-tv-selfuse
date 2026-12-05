@@ -34,14 +34,15 @@ class ContentRepositoryTest {
 
     /** The endpoint that answers today: a registered identity and no signature. */
     private val PLAYBACK_PATH = "/novel/player/multi_video_model/v1/"
-    /**
-     * The endpoint the official app itself uses, and the first door since 2026-11-10.
+    /** The endpoint the official app itself uses, and the first door since 2026-11-10.
      *
      * The POST family above is gone - the site answers a signed request on it with HTTP 200 and
      * a zero-byte body - so the address now comes from this GET path: every parameter sits in
      * the query, the body is empty, and the model comes back inline.
      */
     private val TAB_PATH = "/reading/bookapi/video_tab/multi_video_model/v1/"
+    /** 2026-12：MyDouyin 默认首选路由 v5Player，比 TAB_PATH 更稳。 */
+    private val V5_PLAYER_PATH = "/novel/player/multi_video_model/player/v1"
     /** The registration the playback identity comes from. */
     private val REGISTER_PATH = "/service/2/device_register/"
     /** The public player page, the last of the three doors. */
@@ -101,8 +102,6 @@ class ContentRepositoryTest {
     private fun signedPlayerRepository(videoList: String, seen: MutableList<String> = mutableListOf()) = repository { request ->
         seen += request.url.encodedPath
         when (request.url.encodedPath) {
-            // 新门（App 自己用的那条 GET 路）此刻不答，空答之后才轮到老门。
-            TAB_PATH -> ""
             MODEL_PATH -> """{"code":0,"data":{"video_model":"{\"fallback_api\":\"$FALLBACK\"}"}}"""
             "/video/fplay/1/x" -> """{"video_info":{"data":{"key_seed":"$KEY_SEED","video_list":$videoList}}}"""
             else -> throw AssertionError("unexpected request ${request.url}")
@@ -111,7 +110,6 @@ class ContentRepositoryTest {
 
     private fun playerRepository(page: String) = repository { request ->
         when (request.url.encodedPath) {
-            TAB_PATH -> ""
             MODEL_PATH -> REFUSED
             PUBLIC_PATH -> page
             else -> throw AssertionError("unexpected request ${request.url}")
@@ -156,6 +154,7 @@ class ContentRepositoryTest {
             val payload=when {
                 path==REGISTER_PATH -> REGISTERED
                 path==PLAYBACK_PATH -> REFUSED
+                path==V5_PLAYER_PATH -> ""
                 path==TAB_PATH -> ""
                 path==MODEL_PATH -> model
                 path=="/video/fplay/1/x" -> info
@@ -184,13 +183,15 @@ class ContentRepositoryTest {
         val paths=mutableListOf<String>()
         val repo=repository(tab=tabAnswer(inlineRendition("1080p","bytevc1")).toString()) { request ->
             paths+=request.url.encodedPath
-            throw AssertionError("the retired doors must not be asked while the new door answers")
+            throw AssertionError("the retired doors must not be asked while the tab door answers")
         }
         val result=repo.stream("456","123")
         assertEquals("1080P",result.quality)
         assertTrue(result.url,result.url.startsWith(PLAIN_HOST))
-        // 老的三道门一个都没走。
+        // v5Player 空答后 tab 门答了，老的三道门一个都没走。
         assertTrue(paths.toString(),paths.none { it==MODEL_PATH || it==PUBLIC_PATH || it==PLAYBACK_PATH })
+        // v5Player 被问了但空答，tab 门答了。
+        assertTrue(paths.toString(),paths.any { it==V5_PLAYER_PATH })
     }
 
     /**
@@ -203,15 +204,16 @@ class ContentRepositoryTest {
     @Test fun thePlaybackRequestCarriesTheRegisteredIdentityAndTheSignature() {
         val queries=mutableListOf<String>()
         val headers=mutableListOf<String>()
-        // The interceptor records the query and the headers of the playback request.
+        // The interceptor records the query and the headers of the v5Player and tab requests.
         val recording=ContentRepository(OkHttpClient.Builder().addInterceptor { chain ->
             val request=chain.request()
-            if(request.url.encodedPath==TAB_PATH) {
+            if(request.url.encodedPath==V5_PLAYER_PATH || request.url.encodedPath==TAB_PATH) {
                 queries+=request.url.query.orEmpty()
                 headers+=request.headers.names().joinToString(",")
             }
             val body=when(request.url.encodedPath) {
                 REGISTER_PATH -> REGISTERED
+                V5_PLAYER_PATH -> ""   // v5Player 空答，回退到 tab
                 TAB_PATH -> tabAnswer(inlineRendition("1080p","bytevc1")).toString()
                 else -> throw AssertionError("unexpected request ${request.url}")
             }
@@ -219,20 +221,20 @@ class ContentRepositoryTest {
                 .code(200).message("OK").body(body.toResponseBody()).build()
         }.build())
         recording.stream("456","123")
-        assertEquals(1,queries.size)
-        assertTrue(queries.first(),queries.first().contains("device_id=3313301318833834"))
-        assertTrue(queries.first(),queries.first().contains("iid=3313301318833834"))
-        // cdid 是注册 body 里那个身份的一部分，取址 query 也得带上它。
-        assertTrue(queries.first(),queries.first().contains("cdid="))
-        // 这条 GET 把参数全写在 query 上，body 是空的。
-        assertTrue(queries.first(),queries.first().contains("video_id=123"))
-        // 取址这一档的客户端版本是 73932 / 7.3.9.32，跟注册 body 一致。
-        assertTrue(queries.first(),queries.first().contains("version_name=7.3.9.32"))
+        assertEquals(2,queries.size)
+        // 检查 tab 门的 query（第二个请求）。
+        val tabQuery=queries.last()
+        assertTrue(tabQuery,tabQuery.contains("device_id=3313301318833834"))
+        assertTrue(tabQuery,tabQuery.contains("iid=3313301318833834"))
+        assertTrue(tabQuery,tabQuery.contains("cdid="))
+        assertTrue(tabQuery,tabQuery.contains("video_id=123"))
+        // 取址这一档的客户端版本是 74332 / 7.4.3.32，跟注册 body 一致。
+        assertTrue(tabQuery,tabQuery.contains("version_name=7.4.3.32"))
         // 真签名的四个头：请求票据、时钟、Ladon、Argus。
         for(header in listOf("X-Ss-Req-Ticket","X-Khronos","X-Ladon","X-Argus"))
-            assertTrue(header,headers.first().contains(header,ignoreCase=true))
+            assertTrue(header,headers.last().contains(header,ignoreCase=true))
         // 无正文，所以没有 x-ss-stub；占位签名那套头也不该再出现。
-        assertFalse(headers.first().contains("X-Ss-Stub",ignoreCase=true))
+        assertFalse(headers.last().contains("X-Ss-Stub",ignoreCase=true))
     }
 
 
@@ -264,6 +266,7 @@ class ContentRepositoryTest {
             paths+=path
             val body=when(path) {
                 REGISTER_PATH -> REGISTERED
+                V5_PLAYER_PATH -> ""   // v5Player 空答，回退到 tab
                 TAB_PATH -> tabAnswer(
                     inlineRendition("360p","bytevc1"),
                     inlineRendition("1080p","bytevc1")).toString()
@@ -274,8 +277,8 @@ class ContentRepositoryTest {
         }.build())
         val result=repo.stream("456","123")
         assertEquals("1080P",result.quality)
-        // 只有注册和取址这两个请求走了出去。
-        assertEquals(listOf(REGISTER_PATH,TAB_PATH),paths)
+        // 只有注册、v5Player（空答）和 tab 这三个请求走了出去。
+        assertEquals(listOf(REGISTER_PATH,V5_PLAYER_PATH,TAB_PATH),paths)
     }
 
     /**
@@ -291,6 +294,7 @@ class ContentRepositoryTest {
             val request=chain.request(); val path=request.url.encodedPath
             val body=when(path) {
                 REGISTER_PATH -> { registrations.incrementAndGet(); REGISTERED }
+                V5_PLAYER_PATH -> ""   // v5Player 空答，回退到 tab
                 TAB_PATH -> tabAnswer(inlineRendition("1080p","bytevc1")).toString()
                 else -> throw AssertionError("unexpected request ${request.url}")
             }
@@ -377,9 +381,10 @@ class ContentRepositoryTest {
         val queries=mutableListOf<String>()
         val repo=ContentRepository(OkHttpClient.Builder().addInterceptor { chain ->
             val request=chain.request(); val path=request.url.encodedPath
-            if(path==TAB_PATH) queries+=request.url.query.orEmpty()
+            if(path==V5_PLAYER_PATH || path==TAB_PATH) queries+=request.url.query.orEmpty()
             val body=when(path) {
                 REGISTER_PATH -> REGISTERED
+                V5_PLAYER_PATH -> ""   // v5Player 空答，回退到 tab
                 TAB_PATH -> tabAnswer(inlineRendition("1080p","bytevc1")).toString()
                 else -> throw AssertionError("unexpected request ${request.url}")
             }
@@ -388,9 +393,10 @@ class ContentRepositoryTest {
         }.build())
         val result=repo.stream("456","123")
         assertEquals("1080P",result.quality)
-        assertEquals("the playback request goes out with the registered identity",1,queries.size)
-        assertTrue(queries.first(),queries.first().contains("device_id=3313301318833834"))
-        assertTrue(queries.first(),queries.first().contains("iid=3313301318833834"))
+        // v5Player 空答后 tab 门答了，两个请求都带了注册身份。
+        assertEquals("the playback requests go out with the registered identity",2,queries.size)
+        assertTrue(queries.last(),queries.last().contains("device_id=3313301318833834"))
+        assertTrue(queries.last(),queries.last().contains("iid=3313301318833834"))
     }
 
     /**
@@ -616,6 +622,7 @@ class ContentRepositoryTest {
             val body=when {
                 path==REGISTER_PATH -> REGISTERED
                 path==PLAYBACK_PATH -> REFUSED
+                path==V5_PLAYER_PATH -> ""
                 path==TAB_PATH -> ""
                 path==MODEL_PATH -> { if(attempts.getAndIncrement()%2==0) "" else """{"code":0,"data":{"video_model":"{\"fallback_api\":\"$FALLBACK\"}"}}""" }
                 path=="/video/fplay/1/x" -> """{"video_info":{"data":{"key_seed":"$KEY_SEED","video_list":{"video_5":${rendition("1080p","bytevc1")}}}}}"""
@@ -675,6 +682,7 @@ class ContentRepositoryTest {
         clock: () -> Long = System::currentTimeMillis,
         playback: String = REFUSED,
         tab: String = "",
+        v5Player: String = "",
         register: (Request) -> String = { REGISTERED },
         respond: (Request) -> String
     ) = ContentRepository(
@@ -684,6 +692,7 @@ class ContentRepositoryTest {
                 REGISTER_PATH -> register(request)
                 PLAYBACK_PATH -> playback
                 TAB_PATH -> tab
+                V5_PLAYER_PATH -> v5Player
                 else -> respond(request)
             }
             Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
