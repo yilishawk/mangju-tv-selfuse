@@ -839,13 +839,16 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
      * The doors themselves are described on [stream]; this is where the order is decided.
      */
     private fun streamDoors(seriesId: String, id: String, maxQuality: Int, window: List<String>): StreamInfo {
-        // App 自己用的那条 GET 路先问：2026-11-10 它是唯一还在答的取址接口。
-        try { return tabStream(id,maxQuality) }
-        catch(tab: Exception) {
-            // 它空答时站方没说原因，往后退回老门；老门也空答才轮到公开页（只有 10 秒试看）。
-            if(fallbackCannotHelp(tab)) throw tab
-            try { return streamDoorsLegacy(seriesId,id,maxQuality,window) }
-            catch(legacy: Exception) { legacy.addSuppressed(tab); throw legacy }
+        // 2026-12：MyDouyin 默认首选 v5Player（/player/v1），比 video_tab 更稳。
+        // 三扇门顺序：v5Player → video_tab → 老门（注册身份/签名POST/公开页）。
+        try { return v5PlayerStream(id,maxQuality) }
+        catch(v5: Exception) {
+            try { return tabStream(id,maxQuality) }
+            catch(tab: Exception) {
+                if(fallbackCannotHelp(tab)) throw tab
+                try { return streamDoorsLegacy(seriesId,id,maxQuality,window) }
+                catch(legacy: Exception) { legacy.addSuppressed(tab); legacy.addSuppressed(v5); throw legacy }
+            }
         }
     }
     /**
@@ -903,6 +906,115 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
      * 这条路本来就是 App 自己用的那条（官方 APK 里 GetVideoModelRequest 的参数名就是
      * snake_case），所以它比网页版那条 POST 稳。
      */
+    /**
+     * 2026-12 新增：走 MyDouyin 默认首选路由 v5Player（/player/v1）。
+     *
+     * 路由：GET https://{host}{V5_PLAYER_PATH}?{query}
+     * 参数：V5_PLAYER_DEVICE_PARAMS（74332）+ 注册身份 + 业务参数
+     * 签名：同 tabStream，用 PlayerSigner.headers（x-argus 551 + x-ladon）
+     */
+    private fun v5PlayerStream(id: String, maxQuality: Int): StreamInfo {
+        cachedAddress(id)?.let { return it }
+        val model=v5PlayerModel(id) ?: throw EmptySignedAnswerException()
+        val stream=episodeStream(model,maxQuality)
+        rememberAddress(id,stream)
+        return stream
+    }
+
+    /**
+     * 一次全新身份取 v5Player 播放模型；空答就换一个新身份再来一次。
+     */
+    private fun v5PlayerModel(id: String): JSONObject? {
+        var failure: Exception?=null
+        var empty=false
+        for(attempt in 0..1) {
+            val identity=try { takePlaybackIdentity() }
+            catch(e: Exception) { failure=e; continue }
+            val model=try { v5PlayerModelOnce(id,identity) }
+            catch(e: Exception) { failure=e; continue }
+            if(model!=null) return model
+            empty=true
+        }
+        if(!empty && failure!=null) throw failure
+        throw EmptySignedAnswerException().also { e -> failure?.let { e.addSuppressed(it) } }
+    }
+
+    /**
+     * 一次 GET 请求的 v5Player 播放模型；空答、结构不对、业务码非 0 都算没有。
+     */
+    private fun v5PlayerModelOnce(id: String, identity: PlaybackIdentity): JSONObject? {
+        val ts=clock()/1000
+        val query=v5PlayerQuery(id,identity,ts,clock())
+        for(host in PLAYBACK_HOSTS) {
+            val text=try { v5PlayerText(host,query,ts) } catch(e: Exception) { "" }
+            if(text.isBlank()) continue
+            val root=runCatching { JSONObject(text) }.getOrNull() ?: continue
+            val code=if(root.has("code")) root.optInt("code",-1) else root.optInt("Code",-1)
+            if(code!=0) continue
+            val data=root.optJSONObject("data") ?: continue
+            val rows=data.optJSONObject("video_model_data") ?: data
+            val row=rows.optJSONObject(id)
+                ?: rows.keys().asSequence().mapNotNull { rows.optJSONObject(it) }.firstOrNull()
+                ?: continue
+            val raw=row.opt("video_model") ?: continue
+            val model=when(raw) {
+                is JSONObject -> raw
+                is String -> runCatching { JSONObject(raw) }.getOrNull()
+                else -> null
+            } ?: continue
+            if((model.optJSONArray("video_list")?.length() ?: 0)==0 && !model.has("fallback_api")) continue
+            return model
+        }
+        return null
+    }
+
+    /**
+     * v5Player 路由的 query：参数顺序照抄 tabQuery，设备参数换成 V5_PLAYER_DEVICE_PARAMS。
+     */
+    private fun v5PlayerQuery(id: String, identity: PlaybackIdentity, ts: Long, ticket: Long): String {
+        val values=LinkedHashMap<String,String>(V5_PLAYER_DEVICE_PARAMS)
+        values["device_id"]=identity.deviceId
+        values["iid"]=identity.iid
+        values["cdid"]=identity.cdid
+        values["video_id"]=id
+        values["video_id_type"]="0"
+        values["device_level"]=PLAYBACK_DEVICE_LEVEL.toString()
+        values["need_all_video_definition"]="1"
+        values["need_mp4_align"]="0"
+        values["use_os_player"]="0"
+        values["video_platform"]="1024"
+        values["source"]="0"
+        values["from_video_id"]=""
+        values["ts"]=ts.toString()
+        values["_rticket"]=ticket.toString()
+        return values.entries.joinToString("&") { (k,v) -> playbackEncode(k)+"="+playbackEncode(v) }
+    }
+
+    /**
+     * 一次签名的 v5Player GET 请求。
+     * 路径：V5_PLAYER_PATH（/player/v1），UA：V5_PLAYER_UA（74332）。
+     */
+    private fun v5PlayerText(host: String, query: String, ts: Long): String {
+        val signature=PlayerSigner.headers(query,null,ts)
+        val request=Request.Builder().url("https://$host"+V5_PLAYER_PATH+"?"+query)
+        request.header("User-Agent",V5_PLAYER_UA)
+        request.header("Accept","application/json; charset=utf-8,application/x-protobuf")
+        request.header("sdk-version","2")
+        request.header("x-xs-from-web","0")
+        request.header("passport-sdk-version","50561")
+        request.header("x-ss-dp","8662")
+        for((k,v) in signature) request.header(k,v)
+        request.header("x-tt-dt","")
+        request.header("x-tt-store-region","cn")
+        request.header("x-tt-store-region-src","did")
+        request.header("x-tt-request-tag","t=0;n=0")
+        request.get()
+        return addressLookup { client -> RequestScope.execute(client.newCall(request.build())) { response ->
+            if(!response.isSuccessful) throw HttpStatusException(response.code)
+            response.body?.string() ?: ""
+        } }
+    }
+
     private fun tabStream(id: String, maxQuality: Int): StreamInfo {
         cachedAddress(id)?.let { return it }
         val model=tabVideoModel(id) ?: throw EmptySignedAnswerException()
@@ -969,7 +1081,7 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
      * 顺序不是排版问题：签名把 query 的字节原样算进去，顺序变了就是另一份签名。
      * App 的写法是「设备字段 → 注册身份（device_id / iid / cdid）→ 业务参数 → ts / _rticket」。
      *
-     * - 设备字段用 [VIDEO_TAB_DEVICE_PARAMS]（73932 / 7.3.9.32），跟注册 body 对得上；
+     * - 设备字段用 [VIDEO_TAB_DEVICE_PARAMS]（74332 / 7.4.3.32），跟注册 body 对得上；
      * - 身份是站方发的一次性凭证，三个字段都得带上（cdid 就是注册 body 里那个）；
      * - 业务参数全在 query 上，body 是空的；少一个服务端回 100103 PARAM_INVALID；
      * - ts 是秒，_rticket 是毫秒。
@@ -1524,35 +1636,48 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
          */
         val PLAYBACK_DEVICE_PARAMS: Map<String, String> = linkedMapOf(
             "ac" to "wifi", "channel" to "update_64", "aid" to "8662", "app_name" to "novelread",
-            "version_code" to "71332", "version_name" to "7.1.3.32", "device_platform" to "android",
+            "version_code" to "74332", "version_name" to "7.4.3.32", "device_platform" to "android",
             "os" to "android", "ssmix" to "a", "device_type" to "25053RT47C", "device_brand" to "Redmi",
-            "language" to "zh", "os_api" to "36", "os_version" to "16", "manifest_version_code" to "71332",
-            "resolution" to "1280*2772", "dpi" to "520", "update_version_code" to "71332",
-            "host_abi" to "arm64-v8a", "dragon_device_type" to "phone", "pv_player" to "71332",
+            "language" to "zh", "os_api" to "36", "os_version" to "16", "manifest_version_code" to "74332",
+            "resolution" to "1280*2772", "dpi" to "520", "update_version_code" to "74332",
+            "host_abi" to "arm64-v8a", "dragon_device_type" to "phone", "pv_player" to "74332",
             "compliance_status" to "0", "need_personal_recommend" to "1", "player_so_load" to "1",
             "is_android_pad_screen" to "0"
         )
         /**
-         * 取址这条 GET 用的客户端版本（73932 / 7.3.9.32）。
+         * 取址这条 GET 用的客户端版本（74332 / 7.4.3.32）。
          *
          * 与注册 body 里的版本资料一致：站方 App 自己这条取址路就是这么发的，
          * UA、query 里的版本字段、注册 body 三处必须说同一个版本。
-         * 下面那份 [PLAYBACK_DEVICE_PARAMS]（71332 / 7.1.3.32）是老 POST 门用的，两条路不能混用。
+         * 下面那份 [PLAYBACK_DEVICE_PARAMS]（74332 / 7.4.3.32）是 2026-12 升级后的版本。
          */
         val VIDEO_TAB_DEVICE_PARAMS: Map<String, String> = linkedMapOf(
             "ac" to "wifi", "channel" to "update_64", "aid" to "8662", "app_name" to "novelread",
-            "version_code" to "73932", "version_name" to "7.3.9.32", "device_platform" to "android",
+            "version_code" to "74332", "version_name" to "7.4.3.32", "device_platform" to "android",
             "os" to "android", "ssmix" to "a", "device_type" to "25053RT47C", "device_brand" to "Redmi",
-            "language" to "zh", "os_api" to "36", "os_version" to "16", "manifest_version_code" to "73932",
-            "resolution" to "1280*2772", "dpi" to "520", "update_version_code" to "73932",
-            "host_abi" to "arm64-v8a", "dragon_device_type" to "phone", "pv_player" to "73932",
+            "language" to "zh", "os_api" to "36", "os_version" to "16", "manifest_version_code" to "74332",
+            "resolution" to "1280*2772", "dpi" to "520", "update_version_code" to "74332",
+            "host_abi" to "arm64-v8a", "dragon_device_type" to "phone", "pv_player" to "74332",
             "compliance_status" to "0", "need_personal_recommend" to "1", "player_so_load" to "1",
             "is_android_pad_screen" to "0"
         )
         /**
-         * 取址这条 GET 戴的 UA：视频 UA，把客户端版本换成 73932。
+         * 取址这条 GET 戴的 UA：视频 UA，把客户端版本换成 74332。
          */
-        const val PLAYBACK_TAB_UA = "com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)"
+        const val PLAYBACK_TAB_UA = "com.phoenix.read/74332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)"
+        /**
+         * 2026-12 升级：MyDouyin 默认首选路由 v5Player。
+         * 站方 7.4.3.32 版本的主推取址接口，比 video_tab 更稳。
+         */
+        const val V5_PLAYER_PATH = "/novel/player/multi_video_model/player/v1"
+        /**
+         * v5Player 路由用的设备参数表，同 VIDEO_TAB_DEVICE_PARAMS（74332）。
+         */
+        val V5_PLAYER_DEVICE_PARAMS: Map<String, String> = VIDEO_TAB_DEVICE_PARAMS
+        /**
+         * v5Player 路由戴的 UA。
+         */
+        const val V5_PLAYER_UA = PLAYBACK_TAB_UA
         /**
          * Percent-encoding for the playback query.
          *

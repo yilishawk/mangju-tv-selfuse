@@ -65,7 +65,7 @@ internal object PlaybackDevice {
 
     /** The app's own user agent - the registration is not the playback request. */
     private const val REGISTER_UA =
-        "com.phoenix.read/72232 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)"
+        "com.phoenix.read/74332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)"
 
     /** The fixed salt the ttEncrypt key derivation uses, the same one the app ships with. */
     private const val KDF_SALT =
@@ -144,14 +144,14 @@ internal object PlaybackDevice {
     private fun registerBody(now: Long, cdid: String): ByteArray {
         val header = JSONObject().apply {
             put("display_name", "红果免费短剧")
-            put("update_version_code", 73932)
-            put("manifest_version_code", 73932)
-            put("app_version_minor", "7.3.9.32")
+            put("update_version_code", 74332)
+            put("manifest_version_code", 74332)
+            put("app_version_minor", "7.4.3.32")
             put("aid", 8662)
             put("channel", "update_64")
             put("package", "com.phoenix.read")
-            put("app_version", "7.3.9.32")
-            put("version_code", 73932)
+            put("app_version", "7.4.3.32")
+            put("version_code", 74332)
             put("sdk_version", "3.7.0-rc.34-fanqie-xiaoshuo")
             put("sdk_target_version", 29)
             put("git_hash", "3a88f4e")
