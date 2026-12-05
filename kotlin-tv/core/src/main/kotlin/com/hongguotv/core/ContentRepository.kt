@@ -9,7 +9,9 @@ import org.json.JSONObject
 import org.json.JSONArray
 import org.json.JSONException
 import java.io.IOException
+import java.security.SecureRandom
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 internal fun JSONArray.objects() = (0 until length()).mapNotNull { optJSONObject(it) }
@@ -772,15 +774,19 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
     }
 
     /**
-     * 剧集详情，走签名 POST /novel/player/video_detail/v1/（官方 App 那条路）。
+     * 剧集详情，走官方 App 的签名 POST /novel/player/video_detail/v1/。
      *
-     * 身份用 [VendorConstants.newDevice] 的匿名设备（随机 iid/device_id + 全套 74332 设备字段），
-     * 不需要注册、不走一次性播放身份 —— 详情不是取址。body 是固定的 biz_param 形状（source=4，
-     * caller_scene=single_col），与 openhongguo 的 SeriesBody 一致。卡片复用 [card]（它认
-     * video_data.series_title/series_intro/series_cover），分集取 video_list[].vid。
+     * 整套复刻 openhongguo 的详情链路（2026-12 凯哥拍板"直接把 MyDouyin 的方式拿来用"）：
+     * 73932 设备画像（[DETAIL_DEVICE_PARAMS]，Xiaomi 14 / Android 14）+ 匿名 UA（[DETAIL_UA]），
+     * 签名用 [PlayerSigner]（551 真 x-argus / x-ladon / x-gorgon），不是取址那套 74332 + 老 Signer。
+     * 2026-12 实测：详情 API 站方认的是这套 73932 画像 + 551 签名；TV 端取址用 74332 能过、
+     * 详情用 74332 不过，差别就在画像与签名器。
+     *
+     * 身份是每次随机的 iid / device_id / cdid / openudid（openhongguo 匿名游客模型，无 cookie 也
+     * 照发）。body 照 openhongguo 的 SeriesBody（source=4，caller_scene=single_col）。卡片复用
+     * [card]（认 video_data.series_title/series_intro/series_cover），分集取 video_list[].vid。
      */
     private fun videoDetail(id: String): Detail {
-        val device=VendorConstants.newDevice()
         val body=JSONObject().apply {
             put("series_id",id)
             put("biz_param",JSONObject().apply {
@@ -791,7 +797,7 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
         }.toString().toByteArray(Charsets.UTF_8)
         var failure: Exception?=null
         for(host in VIDEO_DETAIL_HOSTS) {
-            val text=try { videoDetailText(host,device,body) } catch(e: Exception) { failure=e; continue }
+            val text=try { videoDetailText(host,body) } catch(e: Exception) { failure=e; continue }
             val root=runCatching { JSONObject(text) }.getOrNull()
             if(root==null) { failure=IOException("详情响应无法解析"); continue }
             val code=if(root.has("code")) root.optInt("code",-1) else root.optInt("Code",-1)
@@ -817,14 +823,36 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
     }
 
     /**
-     * 一次签名的详情 POST。照 [signedPlaybackText] 的范式：signer.sign 把 query + body +
-     * 时间戳一起算进六个签名头（body 的 md5 进 x-ss-stub，device_id 嵌进 x-medusa），
-     * 同一份签名发给两个宿主。
+     * 一次签名的详情 POST。query 字段顺序照 openhongguo 的 DeviceQueryPairs（含 iid / device_id /
+     * cdid / openudid，签名按 query 字节算，顺序不能乱），签名用 [PlayerSigner]（551 真栈），
+     * 匿名 UA 戴 [DETAIL_UA]。
      */
-    private fun videoDetailText(host: String, device: Map<String,String>, body: ByteArray): String {
-        val signed=signer.sign("https://$host/novel/player/video_detail/v1/",device,body)
-        val request=Request.Builder().url(signed.url)
-        for((k,v) in signed.headers) request.header(k,v)
+    private fun videoDetailText(host: String, body: ByteArray): String {
+        // 每次随机的匿名身份（openhongguo 匿名游客：无 cookie 也照发）。
+        val digits = { n: Int -> (1..n).joinToString("") { (SecureRandom().nextInt(10)).toString() } }
+        val iid=digits(16); val deviceId=digits(16)
+        val cdid=UUID.randomUUID().toString(); val openudid=UUID.randomUUID().toString()
+        val values=LinkedHashMap<String,String>()
+        values["iid"]=iid; values["device_id"]=deviceId; values["ac"]="wifi"
+        values["channel"]="xiaomi_8662_64"; values["aid"]="8662"; values["app_name"]="novelread"
+        values["cdid"]=cdid; values["version_code"]="73932"; values["version_name"]="7.3.9.32"
+        values["device_platform"]="android"; values["os"]="android"; values["ssmix"]="a"
+        values["device_type"]="23127PN0CC"; values["device_brand"]="Xiaomi"; values["language"]="zh"
+        values["os_api"]="34"; values["os_version"]="14"; values["manifest_version_code"]="73932"
+        values["resolution"]="1200*2670"; values["dpi"]="460"; values["update_version_code"]="73932"
+        values["host_abi"]="arm64-v8a"; values["dragon_device_type"]="phone"; values["pv_player"]="73932"
+        values["compliance_status"]="0"; values["need_personal_recommend"]="1"
+        values["player_so_load"]="1"; values["is_android_pad_screen"]="0"; values["openudid"]=openudid
+        val ts=(System.currentTimeMillis()/1000).toInt(); val ticket=System.currentTimeMillis()
+        values["ts"]=ts.toString(); values["_rticket"]=ticket.toString()
+        val query=values.entries.joinToString("&") { (k,v) -> Signer.encode(k)+"="+Signer.encode(v) }
+        val url="https://$host/novel/player/video_detail/v1/?"+query
+        val signature=PlayerSigner.headers(query,body,ts.toLong())
+        val request=Request.Builder().url(url)
+        request.header("User-Agent",DETAIL_UA)
+        request.header("x-ss-dp","8662")
+        request.header("lc","101")
+        for((k,v) in signature) request.header(k,v)
         request.post(body.toRequestBody("application/json; charset=UTF-8".toMediaType()))
         return addressLookup { client -> RequestScope.execute(client.newCall(request.build())) { response ->
             if(!response.isSuccessful) throw HttpStatusException(response.code)
@@ -1761,6 +1789,30 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
          */
         const val VIDEO_DETAIL_API = "https://api5-normal-sinfonlinea.fqnovel.com/novel/player/video_detail/v1/"
         val VIDEO_DETAIL_HOSTS = listOf("api5-normal-sinfonlinea.fqnovel.com", "api5-normal-sinfonlineb.fqnovel.com")
+
+        /**
+         * 详情这条签名路复刻 openhongguo 的设备画像：7.3.9.32 + Xiaomi 14（23127PN0CC，
+         * Android 14 / API 34 / 1200*2670 / DPI 460 / xiaomi_8662_64）。字段顺序照抄
+         * openhongguo 的 DeviceQueryPairs（签名按 query 字节算，顺序变一份签名就废）。
+         *
+         * 2026-12 实测：详情 API 站方认的是这套 73932 画像 + 551 真签名（PlayerSigner），
+         * 不是 TV 端取址那套 74332 Redmi 画像 + 老 Signer。取址用 74332 能过，详情用 74332 不过，
+         * 差别在画像与签名器。这里单独开一套，不碰取址链路。
+         */
+        val DETAIL_DEVICE_PARAMS: Map<String, String> = linkedMapOf(
+            "ac" to "wifi", "channel" to "xiaomi_8662_64", "aid" to "8662", "app_name" to "novelread",
+            "version_code" to "73932", "version_name" to "7.3.9.32", "device_platform" to "android",
+            "os" to "android", "ssmix" to "a", "device_type" to "23127PN0CC", "device_brand" to "Xiaomi",
+            "language" to "zh", "os_api" to "34", "os_version" to "14", "manifest_version_code" to "73932",
+            "resolution" to "1200*2670", "dpi" to "460", "update_version_code" to "73932",
+            "host_abi" to "arm64-v8a", "dragon_device_type" to "phone", "pv_player" to "73932",
+            "compliance_status" to "0", "need_personal_recommend" to "1", "player_so_load" to "1",
+            "is_android_pad_screen" to "0"
+        )
+
+        /** 详情路戴的匿名 UA（openhongguo 抓包版 Cronet，7.3.9.32 / Xiaomi 14）。 */
+        const val DETAIL_UA =
+            "com.phoenix.read/73932 (Linux; U; Android 14; zh_CN; 23127PN0CC; Build/UKQ1.230804.001; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)"
         /**
          * Percent-encoding for the playback query.
          *
