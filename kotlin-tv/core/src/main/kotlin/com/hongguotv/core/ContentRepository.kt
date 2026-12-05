@@ -753,11 +753,83 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
     }
     fun detail(id: String): Detail {
         require(id.matches(Regex("[0-9]{1,30}")))
-        val o=router("$site/detail?series_id=$id").optJSONObject("detail_page")?.optJSONObject("seriesDetail") ?: throw IOException("剧集详情暂不可用")
-        val raw=o.optJSONArray("vid_list") ?: throw IOException("分集暂不可用")
-        val episodes=(0 until raw.length()).map { raw.getString(it) }
-        if(episodes.isEmpty() || episodes.any { !it.matches(Regex("[0-9]{1,30}")) } || episodes.distinct().size!=episodes.size) throw IOException("分集数据异常")
-        return Detail(card(o).copy(id=id),episodes)
+        // 2026-12：详情改走官方 App 的签名 POST（/novel/player/video_detail/v1/）。
+        // 公开网页 hongguoduanju.com/detail 这条 SSR 通道失效后（旧版本也读不出详情页），
+        // 详情页只能从签名接口拿。签名接口拿不到时回退到公开网页，网页修好了也不受影响。
+        try {
+            return videoDetail(id)
+        } catch(signed: Exception) {
+            try {
+                val o=router("$site/detail?series_id=$id").optJSONObject("detail_page")?.optJSONObject("seriesDetail") ?: throw IOException("剧集详情暂不可用")
+                val raw=o.optJSONArray("vid_list") ?: throw IOException("分集暂不可用")
+                val episodes=(0 until raw.length()).map { raw.getString(it) }
+                if(episodes.isEmpty() || episodes.any { !it.matches(Regex("[0-9]{1,30}")) } || episodes.distinct().size!=episodes.size) throw IOException("分集数据异常")
+                return Detail(card(o).copy(id=id),episodes)
+            } catch(web: Exception) {
+                web.addSuppressed(signed); throw web
+            }
+        }
+    }
+
+    /**
+     * 剧集详情，走签名 POST /novel/player/video_detail/v1/（官方 App 那条路）。
+     *
+     * 身份用 [VendorConstants.newDevice] 的匿名设备（随机 iid/device_id + 全套 74332 设备字段），
+     * 不需要注册、不走一次性播放身份 —— 详情不是取址。body 是固定的 biz_param 形状（source=4，
+     * caller_scene=single_col），与 openhongguo 的 SeriesBody 一致。卡片复用 [card]（它认
+     * video_data.series_title/series_intro/series_cover），分集取 video_list[].vid。
+     */
+    private fun videoDetail(id: String): Detail {
+        val device=VendorConstants.newDevice()
+        val body=JSONObject().apply {
+            put("series_id",id)
+            put("biz_param",JSONObject().apply {
+                put("caller_scene","single_col"); put("detail_page_version",0); put("from_video_id","")
+                put("need_all_video_definition",false); put("need_mp4_align",false)
+                put("source",4); put("video_id_type",1)
+            })
+        }.toString().toByteArray(Charsets.UTF_8)
+        var failure: Exception?=null
+        for(host in VIDEO_DETAIL_HOSTS) {
+            val text=try { videoDetailText(host,device,body) } catch(e: Exception) { failure=e; continue }
+            val root=runCatching { JSONObject(text) }.getOrNull()
+            if(root==null) { failure=IOException("详情响应无法解析"); continue }
+            val code=if(root.has("code")) root.optInt("code",-1) else root.optInt("Code",-1)
+            if(code!=0) { failure=IOException("详情接口回 code=$code"); continue }
+            val payload=root.optJSONObject("data")
+            if(payload==null) { failure=IOException("详情响应缺 data"); continue }
+            val card=payload.optJSONObject("video_data")
+            if(card!=null) {
+                val episodes=payload.optJSONArray("video_list")?.let { arr ->
+                    (0 until arr.length()).mapNotNull { i ->
+                        val vid=arr.optJSONObject(i)?.optString("vid") ?: ""
+                        vid.takeIf { it.isNotEmpty() && it.matches(Regex("[0-9]{1,30}")) }
+                    }
+                } ?: emptyList()
+                if(episodes.isNotEmpty()) {
+                    val series=card(payload).copy(id=id)
+                    if(series.title.isNotBlank()) return Detail(series,episodes)
+                }
+            }
+            failure=IOException("详情响应缺 video_data/video_list")
+        }
+        throw failure ?: IOException("剧集详情暂不可用")
+    }
+
+    /**
+     * 一次签名的详情 POST。照 [signedPlaybackText] 的范式：signer.sign 把 query + body +
+     * 时间戳一起算进六个签名头（body 的 md5 进 x-ss-stub，device_id 嵌进 x-medusa），
+     * 同一份签名发给两个宿主。
+     */
+    private fun videoDetailText(host: String, device: Map<String,String>, body: ByteArray): String {
+        val signed=signer.sign("https://$host/novel/player/video_detail/v1/",device,body)
+        val request=Request.Builder().url(signed.url)
+        for((k,v) in signed.headers) request.header(k,v)
+        request.post(body.toRequestBody("application/json; charset=UTF-8".toMediaType()))
+        return addressLookup { client -> RequestScope.execute(client.newCall(request.build())) { response ->
+            if(!response.isSuccessful) throw HttpStatusException(response.code)
+            response.body?.string() ?: ""
+        } }
     }
     /**
      * Find the other seasons of the same show.
@@ -1678,6 +1750,17 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
          * v5Player 路由戴的 UA。
          */
         const val V5_PLAYER_UA = PLAYBACK_TAB_UA
+
+        /**
+         * 剧集详情走官方 App 现在用的那条签名 POST 路（2026-12 借鉴 MyDouyin/openhongguo）。
+         *
+         * 公开网页 hongguoduanju.com/detail?series_id= 这条 SSR 通道 2026-12 起失效，旧版本也
+         * 读不出详情页。官方 App 用匿名设备 + 签名 POST 读 /novel/player/video_detail/v1/，
+         * 响应 data.video_data（卡片）+ data.video_list[].vid（分集），与取址链路同族同宿主。
+         * 两宿主取其一有数据即可。
+         */
+        const val VIDEO_DETAIL_API = "https://api5-normal-sinfonlinea.fqnovel.com/novel/player/video_detail/v1/"
+        val VIDEO_DETAIL_HOSTS = listOf("api5-normal-sinfonlinea.fqnovel.com", "api5-normal-sinfonlineb.fqnovel.com")
         /**
          * Percent-encoding for the playback query.
          *
