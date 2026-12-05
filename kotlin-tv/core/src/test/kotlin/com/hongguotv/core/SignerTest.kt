@@ -6,8 +6,18 @@ class SignerTest {
     // signing.json was captured with the device pair that VendorConstants used to hardcode, so the
     // oracle has to be replayed against that exact identity. Production no longer sends it -
     // see [VendorConstants.newDevice] - which is why this is passed in rather than defaulted.
+    // The oracle was recorded against 71332 / 7.1.3.32; the live parameters have moved on to
+    // 74332, so the oracle device keeps the old version fields pinned.
     private val oracleDevice = VendorConstants.device +
-        mapOf("iid" to "1905892595382586", "device_id" to "1905892595378490")
+        mapOf(
+            "version_code" to "71332",
+            "version_name" to "7.1.3.32",
+            "manifest_version_code" to "71332",
+            "update_version_code" to "71332",
+            "pv_player" to "71332",
+            "iid" to "1905892595382586",
+            "device_id" to "1905892595378490"
+        )
 
     @Test fun matchesPinnedJavaScriptOracleAcrossTimestampVariants() {
         val rows = JSONArray(javaClass.getResource("/signing.json")!!.readText())
