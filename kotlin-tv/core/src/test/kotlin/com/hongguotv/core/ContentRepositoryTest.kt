@@ -181,17 +181,16 @@ class ContentRepositoryTest {
      */
     @Test fun streamAsksTheEndpointTheAppItselfUsesFirst() {
         val paths=mutableListOf<String>()
+        // v5Player 空答，tab 答了，老门一个都不走。
         val repo=repository(tab=tabAnswer(inlineRendition("1080p","bytevc1")).toString()) { request ->
             paths+=request.url.encodedPath
-            throw AssertionError("the retired doors must not be asked while the tab door answers")
+            throw AssertionError("the retired doors must not be asked while the tab door answers: ${request.url}")
         }
         val result=repo.stream("456","123")
         assertEquals("1080P",result.quality)
         assertTrue(result.url,result.url.startsWith(PLAIN_HOST))
-        // v5Player 空答后 tab 门答了，老的三道门一个都没走。
-        assertTrue(paths.toString(),paths.none { it==MODEL_PATH || it==PUBLIC_PATH || it==PLAYBACK_PATH })
-        // v5Player 被问了但空答，tab 门答了。
-        assertTrue(paths.toString(),paths.any { it==V5_PLAYER_PATH })
+        // 老门一个都没走（respond lambda 没被调用）。
+        assertTrue(paths.toString(),paths.isEmpty())
     }
 
     /**
@@ -204,7 +203,8 @@ class ContentRepositoryTest {
     @Test fun thePlaybackRequestCarriesTheRegisteredIdentityAndTheSignature() {
         val queries=mutableListOf<String>()
         val headers=mutableListOf<String>()
-        // The interceptor records the query and the headers of the v5Player and tab requests.
+        // The interceptor records the query and the headers of the v5Player request.
+        val tab=tabAnswer(inlineRendition("1080p","bytevc1")).toString()
         val recording=ContentRepository(OkHttpClient.Builder().addInterceptor { chain ->
             val request=chain.request()
             if(request.url.encodedPath==V5_PLAYER_PATH || request.url.encodedPath==TAB_PATH) {
@@ -213,28 +213,28 @@ class ContentRepositoryTest {
             }
             val body=when(request.url.encodedPath) {
                 REGISTER_PATH -> REGISTERED
-                V5_PLAYER_PATH -> ""   // v5Player 空答，回退到 tab
-                TAB_PATH -> tabAnswer(inlineRendition("1080p","bytevc1")).toString()
+                V5_PLAYER_PATH -> tab   // v5Player 直接答，不回退 tab
+                TAB_PATH -> tab
                 else -> throw AssertionError("unexpected request ${request.url}")
             }
             Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
                 .code(200).message("OK").body(body.toResponseBody()).build()
         }.build())
         recording.stream("456","123")
-        assertEquals(2,queries.size)
-        // 检查 tab 门的 query（第二个请求）。
-        val tabQuery=queries.last()
-        assertTrue(tabQuery,tabQuery.contains("device_id=3313301318833834"))
-        assertTrue(tabQuery,tabQuery.contains("iid=3313301318833834"))
-        assertTrue(tabQuery,tabQuery.contains("cdid="))
-        assertTrue(tabQuery,tabQuery.contains("video_id=123"))
+        assertEquals(1,queries.size)
+        // 检查 v5Player 门的 query。
+        val v5Query=queries.first()
+        assertTrue(v5Query,v5Query.contains("device_id=3313301318833834"))
+        assertTrue(v5Query,v5Query.contains("iid=3313301318833834"))
+        assertTrue(v5Query,v5Query.contains("cdid="))
+        assertTrue(v5Query,v5Query.contains("video_id=123"))
         // 取址这一档的客户端版本是 74332 / 7.4.3.32，跟注册 body 一致。
-        assertTrue(tabQuery,tabQuery.contains("version_name=7.4.3.32"))
+        assertTrue(v5Query,v5Query.contains("version_name=7.4.3.32"))
         // 真签名的四个头：请求票据、时钟、Ladon、Argus。
         for(header in listOf("X-Ss-Req-Ticket","X-Khronos","X-Ladon","X-Argus"))
-            assertTrue(header,headers.last().contains(header,ignoreCase=true))
+            assertTrue(header,headers.first().contains(header,ignoreCase=true))
         // 无正文，所以没有 x-ss-stub；占位签名那套头也不该再出现。
-        assertFalse(headers.last().contains("X-Ss-Stub",ignoreCase=true))
+        assertFalse(headers.first().contains("X-Ss-Stub",ignoreCase=true))
     }
 
 
@@ -261,15 +261,16 @@ class ContentRepositoryTest {
      */
     @Test fun theInlineRenditionsArePlayedWithoutASecondAddress() {
         val paths=mutableListOf<String>()
+        val tab=tabAnswer(
+            inlineRendition("360p","bytevc1"),
+            inlineRendition("1080p","bytevc1")).toString()
         val repo=ContentRepository(OkHttpClient.Builder().addInterceptor { chain ->
             val request=chain.request(); val path=request.url.encodedPath
             paths+=path
             val body=when(path) {
                 REGISTER_PATH -> REGISTERED
-                V5_PLAYER_PATH -> ""   // v5Player 空答，回退到 tab
-                TAB_PATH -> tabAnswer(
-                    inlineRendition("360p","bytevc1"),
-                    inlineRendition("1080p","bytevc1")).toString()
+                V5_PLAYER_PATH -> tab   // v5Player 直接答，不回退 tab
+                TAB_PATH -> tab
                 else -> throw AssertionError("unexpected request ${request.url}")
             }
             Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
@@ -277,8 +278,8 @@ class ContentRepositoryTest {
         }.build())
         val result=repo.stream("456","123")
         assertEquals("1080P",result.quality)
-        // 只有注册、v5Player（空答）和 tab 这三个请求走了出去。
-        assertEquals(listOf(REGISTER_PATH,V5_PLAYER_PATH,TAB_PATH),paths)
+        // 只有注册和 v5Player 取址两个请求走了出去（v5Player 答了，tab 没问）。
+        assertEquals(listOf(REGISTER_PATH,V5_PLAYER_PATH),paths)
     }
 
     /**
@@ -290,12 +291,13 @@ class ContentRepositoryTest {
      */
     @Test fun theAddressIsFetchedOnceAndThenKept() {
         val registrations=java.util.concurrent.atomic.AtomicInteger()
+        val v5=tabAnswer(inlineRendition("1080p","bytevc1")).toString()
         val repo=ContentRepository(OkHttpClient.Builder().addInterceptor { chain ->
             val request=chain.request(); val path=request.url.encodedPath
             val body=when(path) {
                 REGISTER_PATH -> { registrations.incrementAndGet(); REGISTERED }
-                V5_PLAYER_PATH -> ""   // v5Player 空答，回退到 tab
-                TAB_PATH -> tabAnswer(inlineRendition("1080p","bytevc1")).toString()
+                V5_PLAYER_PATH -> v5   // v5Player 直接答，不回退 tab
+                TAB_PATH -> v5
                 else -> throw AssertionError("unexpected request ${request.url}")
             }
             Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
@@ -382,10 +384,11 @@ class ContentRepositoryTest {
         val repo=ContentRepository(OkHttpClient.Builder().addInterceptor { chain ->
             val request=chain.request(); val path=request.url.encodedPath
             if(path==V5_PLAYER_PATH || path==TAB_PATH) queries+=request.url.query.orEmpty()
+            val tab=tabAnswer(inlineRendition("1080p","bytevc1")).toString()
             val body=when(path) {
                 REGISTER_PATH -> REGISTERED
-                V5_PLAYER_PATH -> ""   // v5Player 空答，回退到 tab
-                TAB_PATH -> tabAnswer(inlineRendition("1080p","bytevc1")).toString()
+                V5_PLAYER_PATH -> tab   // v5Player 直接答，不回退 tab
+                TAB_PATH -> tab
                 else -> throw AssertionError("unexpected request ${request.url}")
             }
             Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
@@ -393,10 +396,10 @@ class ContentRepositoryTest {
         }.build())
         val result=repo.stream("456","123")
         assertEquals("1080P",result.quality)
-        // v5Player 空答后 tab 门答了，两个请求都带了注册身份。
-        assertEquals("the playback requests go out with the registered identity",2,queries.size)
-        assertTrue(queries.last(),queries.last().contains("device_id=3313301318833834"))
-        assertTrue(queries.last(),queries.last().contains("iid=3313301318833834"))
+        // v5Player 直接答了，只带注册身份发了一次取址请求。
+        assertEquals("the playback request goes out with the registered identity",1,queries.size)
+        assertTrue(queries.first(),queries.first().contains("device_id=3313301318833834"))
+        assertTrue(queries.first(),queries.first().contains("iid=3313301318833834"))
     }
 
     /**
