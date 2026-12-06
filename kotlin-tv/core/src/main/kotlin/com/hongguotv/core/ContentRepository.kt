@@ -765,7 +765,10 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
                 val o=router("$site/detail?series_id=$id").optJSONObject("detail_page")?.optJSONObject("seriesDetail") ?: throw IOException("剧集详情暂不可用")
                 val raw=o.optJSONArray("vid_list") ?: throw IOException("分集暂不可用")
                 val episodes=(0 until raw.length()).map { raw.getString(it) }
-                if(episodes.isEmpty() || episodes.any { !it.matches(Regex("[0-9]{1,30}")) } || episodes.distinct().size!=episodes.size) throw IOException("分集数据异常")
+                // 2026-12-06 真机抓包实测：网页的 vid_list 不再是纯数字，而是 v1_q3ZCuRIvrJ4ry0Un27t3yrJzkzQ
+                // 这种编码串。原来那条「必须是 1-30 位数字」的校验会把整页判成分集数据异常，
+                // 白白丢掉公开页仅有的 3 集。这里只要求非空、去重后数量不变。
+                if(episodes.isEmpty() || episodes.any { it.isBlank() } || episodes.distinct().size!=episodes.size) throw IOException("分集数据异常")
                 return Detail(card(o).copy(id=id),episodes)
             } catch(web: Exception) {
                 web.addSuppressed(signed); throw web
@@ -804,9 +807,12 @@ class ContentRepository(val http: OkHttpClient = playbackHttpClient(), private v
             if(code!=0) { failure=IOException("详情接口回 code=$code"); continue }
             val payload=root.optJSONObject("data")
             if(payload==null) { failure=IOException("详情响应缺 data"); continue }
-            val card=payload.optJSONObject("video_data")
-            if(card!=null) {
-                val episodes=payload.optJSONArray("video_list")?.let { arr ->
+            // 2026-12-06 真机抓包实测：video_list 挂在 data.video_data 里面，不在 data 上。
+            // 之前写成 payload.optJSONArray("video_list") 取错层级 → 永远为空 → 误判"缺分集"，
+            // 白白回退到网页。data 的直接子键只有 video_data 和 video_relate_book。
+            val videoData=payload.optJSONObject("video_data")
+            if(videoData!=null) {
+                val episodes=videoData.optJSONArray("video_list")?.let { arr ->
                     (0 until arr.length()).mapNotNull { i ->
                         val vid=arr.optJSONObject(i)?.optString("vid") ?: ""
                         vid.takeIf { it.isNotEmpty() && it.matches(Regex("[0-9]{1,30}")) }
