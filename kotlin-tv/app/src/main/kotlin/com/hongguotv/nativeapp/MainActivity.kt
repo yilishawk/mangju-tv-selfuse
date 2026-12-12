@@ -299,6 +299,48 @@ class MainActivity: Activity() {
     private var synopsisExpanded=false
     private var player: ExoPlayer?=null
     private var video: RemoteVideo?=null
+    /**
+     * 队列里第二集对应的剧集索引；-1 表示队列里没有第二集。
+     *
+     * 走播放队列而不是每次 setMediaSource，是为了让 ExoPlayer 在 mediaItem 之间做过渡
+     * （onMediaItemTransition）而不是 stop()。stop() 会 release 解码器，下一个 mediaItem
+     * 又要重新 create —— 那 725ms 的 codec 初始化就是这么来的。过渡路径上解码器还在，
+     * Media3 的 canReuseCodec 才有机会命中。
+     */
+    private var queuedEpisodeIndex=-1
+    /**
+     * 队列里第二集的流。它被 MediaSource 捕获着，切走或退出时必须 close。
+     *
+     * 和 [video] 一样是 RemoteVideo 的唯一持有者：一份流只能有一个主人，两边都持有会在
+     * close 时把对方正在读的流关掉。
+     */
+    private var queuedVideo: RemoteVideo?=null
+    /**
+     * 刚被换下来的那份流，多留一集再关。
+     *
+     * 过渡发生的那一刻，旧 MediaSource 的加载线程可能还停在 [RemoteVideo.read] 里面。这时候
+     * 关掉它，那次读会带着「播放请求已取消」抛回去 —— 对象已经废弃了，但 ExoPlayer 要不要
+     * 把它当成错误上报，是它内部取消时序的细节，不该拿这个赌。等到下一次过渡，旧的那个
+     * mediaItem 早已被移出队列、MediaSource 也已 release，再关就是干净的。
+     */
+    private var retiredVideo: RemoteVideo?=null
+    /**
+     * 播放器当前 mediaItem 对应的剧集 id。
+     *
+     * 用来分辨一次过渡是谁发起的：和这里相同，说明是 [playEpisode] 自己 seek 过去的，账已经
+     * 记过了；不同，说明是播放器在本集播完时自己滑到了队列里的下一集，那笔账要在
+     * onMediaItemTransition 里补。
+     */
+    private var currentMediaId=""
+    /**
+     * 本集开始计时的起点，以及「还没打过 ready / 首帧」两个一次性标记。
+     *
+     * 原来是 playEpisode 里的局部变量。改成字段是因为队列过渡不会重进 playEpisode ——
+     * 计时和打点得能重新武装一次，否则队列那条路上的耗时永远打不出来。
+     */
+    private var playbackStarted=0L
+    private var awaitingReady=true
+    private var awaitingFrame=true
     private var playbackReady=false
     private var pausedForLifecycle=false
     private lateinit var hud: LinearLayout
@@ -323,6 +365,13 @@ class MainActivity: Activity() {
     /** 这条原因是哪一集的：换集了它就得跟着走。 */
     private var playbackFailureEpisode: Int = -1
     private var lastSaved=0L
+    /**
+     * 当前这一集的时长，由每秒的 tick 记下来。
+     *
+     * 队列过渡时上一集是「自己播完的」，不经过 STATE_ENDED，那时候 player.duration 已经是下一集
+     * 的了 —— 要给它记一条「已看完」，得留着它自己的时长。
+     */
+    private var episodeDurationMs=0L
     private var quality=""
     private val tick=object: Runnable {
         override fun run() {
@@ -337,7 +386,7 @@ class MainActivity: Activity() {
                     // 离已加载的末尾近了它就去问下一窗。倍速也要告诉它：2 倍速时视频时间走得快，
                     // 提前量得跟着放大，不然上一窗播完了下一窗还没到。
                     val duration=p.duration
-                    if(duration>0) danmakuSession.setDuration(duration)
+                    if(duration>0) { danmakuSession.setDuration(duration); episodeDurationMs=duration }
                     danmakuSession.setSpeed(p.playbackParameters.speed)
                     danmakuSession.onPosition(p.currentPosition)
                 }
@@ -1553,7 +1602,6 @@ class MainActivity: Activity() {
         // 上一集的弹幕先撤下来 —— 换集到新地址取到之前，画面上不该还飘着旧集的弹幕。
         danmakuSession.stop(); danmakuOverlay?.setItems(emptyList())
         val data=detail ?: return
-        val playbackStarted=android.os.SystemClock.elapsedRealtime()
         val reuse=screen=="player" && player!=null && playerView!=null && !recovering && !playError
         library.setWatched(data.series.id,false)
         val selectedIndex=index.coerceIn(0,data.episodes.lastIndex)
@@ -1570,17 +1618,31 @@ class MainActivity: Activity() {
         // 画面开始了，页面那份备集就停掉：它再拉那一兆是在跟画面抢带宽。
         pagePreparation.cancel()
         saveProgress(); library.flush(); invalidatePage(); favoriteMonitor.stop(); releaseCatalogViews()
-        if(reuse) {
+        // 队列命中：下一集已经作为 mediaItem 排在播放器里了，这一次切集可以走过渡而不是重启。
+        // 三个前提缺一不可 —— 同一个播放器、队列里正是这一集、而且要从头开始放：带进度的那次
+        // 是跳转而不是连播，那种情况还是老老实实重建。
+        val queued=reuse && position==0L && queuedVideo!=null && queuedEpisodeIndex==selectedIndex && player?.hasNextMediaItem()==true
+        if(queued) {
+            cancelRecovery(); cancelPrefetch(); tvTools.close()
+            episodePanel?.dismiss(); episodePanel=null; speedDialog?.dismiss(); speedDialog=null
+            main.removeCallbacks(hideHud); main.removeCallbacks(seekRunnable); pendingSeek=null
+            // 监听器、PlayerView、HUD 全部留着：播放器还是那一个，过渡回调也还归它管。
+            retiredVideo?.close(); retiredVideo=video
+            video=queuedVideo; queuedVideo=null; queuedEpisodeIndex=-1
+        } else if(reuse) {
             cancelRecovery(); cancelPrefetch(); tvTools.close()
             episodePanel?.dismiss(); episodePanel=null; speedDialog?.dismiss(); speedDialog=null
             playerListener?.let { player?.removeListener(it) }; playerListener=null
-            player?.stop(); player?.clearMediaItems()
+            player?.stop(); player?.clearMediaItems(); clearQueue()
             video?.close(); video=null
             main.removeCallbacks(hideHud); main.removeCallbacks(seekRunnable); pendingSeek=null
         } else releasePlayer()
         artwork.cancelPage(clearMemory=true)
-        video=prefetched
-        var firstReady=true; var firstFrame=true
+        // 队列命中的时候 video 已经是队列里那一份了，别再拿（空的）prefetched 覆盖它。
+        if(!queued) video=prefetched
+        awaitingReady=true; awaitingFrame=true
+        playbackStarted=android.os.SystemClock.elapsedRealtime()
+        currentMediaId=data.episodes[selectedIndex]
         if(!recovering) recovery.reset()
         retryNotBeforeMs=0
         autoRecovery=false; readySince=0; startPosition=position.coerceAtLeast(0); requestedAutoplay=autoplay
@@ -1630,6 +1692,20 @@ class MainActivity: Activity() {
         controls.removeAllViews(); controls.visibility=View.GONE; transportPlay=null; sleepButton=null
         syncMediaSession()
         val requestedId=data.episodes[episodeIndex]; val maxQuality=library.maxQuality; val ticket=generation
+        if(queued) {
+            // 队列过渡：地址、首包、那一兆预热都已经在队列里那一份上了，这里只剩「让播放器滑过去」。
+            // 不 prepare 一个新播放器、不 setMediaSource，因此不会 release 解码器 —— 这就是这条
+            // 路想省下的那七百毫秒。prepare() 仍然叫一次：它幂等，且能保证新 mediaItem 立刻开始取流。
+            val p=player ?: return
+            p.setPlaybackSpeed(library.playbackSpeed)
+            android.util.Log.i("HongguoTV","Playback prepare begin episode=${episodeIndex+1} elapsedMs=0 queued=true")
+            p.seekToNextMediaItem(); p.prepare()
+            p.playWhenReady=foreground && requestedAutoplay && !pausedForLifecycle && episodePanel==null
+            if(library.danmakuEnabled) danmakuSession.start(data.series.id,requestedId,0L,0L)
+            // 看过的那一项要移出去，否则队列会越排越长（见 trimQueue）。
+            trimQueue(p)
+            return
+        }
         work({ prefetched ?: run {
             // 取址带上一段剧集：一次注册换一整段地址，连着看时不会每集都去注册一次。
             val info=adopted ?: repository.stream(data.series.id,requestedId,maxQuality,data.episodes)
@@ -1637,7 +1713,10 @@ class MainActivity: Activity() {
         }}, { remote ->
             video=remote; quality=remote.info.quality
             val p=player ?: run {
-                val load=DefaultLoadControl.Builder().setBufferDurationsMs(15000,30000,1000,2000).setTargetBufferBytes(12*1024*1024).build()
+                // 队列实验：缓冲上限从 30s 压到 12s，给队列里的下一项留出预加载余量。
+                // 上限占满时 ExoPlayer 不为下一项取流，下一项就一直没 prepare，本集播完只能
+                // 进 ENDED —— 那一下会释放视频解码器（见 adoptQueuedEpisode）。
+                val load=DefaultLoadControl.Builder().setBufferDurationsMs(8000,12000,1000,2000).setTargetBufferBytes(12*1024*1024).build()
                 val renderers=androidx.media3.exoplayer.DefaultRenderersFactory(this).setEnableDecoderFallback(true)
                 ExoPlayer.Builder(this,renderers).setLoadControl(load).build().also {
                     player=it; playerView?.player=it
@@ -1647,7 +1726,9 @@ class MainActivity: Activity() {
             }
             p.setPlaybackSpeed(library.playbackSpeed)
             val listener=object: Player.Listener {
-                private fun active()=player===p && generation==ticket && p.currentMediaItem?.mediaId==requestedId
+                // 认「当前这一集」用字段而不是这里捕获的 requestedId：队列过渡之后当前集变了，
+                // 而这个监听器不换 —— 它得跟着走，不能因为集数变了就把自己判成失效。
+                private fun active()=player===p && generation==ticket && p.currentMediaItem?.mediaId==currentMediaId
                 override fun onPlaybackStateChanged(state: Int) {
                     if(!active()) return
                     // 缓冲时把 HUD 亮起来：播放器自带的居中转圈已经关掉了，得有地方告诉用户「在等」。
@@ -1661,22 +1742,51 @@ class MainActivity: Activity() {
                         playbackReady=true
                         // 播起来了，之前的失败原因就不再成立了：留着它，下一次失败之前它会一直挂在屏幕上。
                         playbackFailureReason=""; playbackFailureEpisode=-1
-                        if(firstReady) { firstReady=false; readySince=android.os.SystemClock.elapsedRealtime(); android.util.Log.i("HongguoTV","Playback ready episode=${episodeIndex+1} preloaded=${prefetched!=null} reused=$reuse elapsedMs=${readySince-playbackStarted}") }
+                        if(awaitingReady) { awaitingReady=false; readySince=android.os.SystemClock.elapsedRealtime(); android.util.Log.i("HongguoTV","Playback ready episode=${episodeIndex+1} preloaded=${prefetched!=null} reused=$reuse elapsedMs=${readySince-playbackStarted}") }
                         if(hud.visibility==View.VISIBLE) updatePlaybackText()
                     }
                     syncMediaSession()
                     if(state==Player.STATE_ENDED) {
                         saveProgress(true)
-                        if(sleepTimer.episodeEnded()) stopForSleep()
+                        // 队列里排着下一集的时候，播放器会自己过渡过去 —— 这时候绝不能再去叫
+                        // playEpisode：那一下会把刚过渡好的播放器推倒重建，重新取址、重新 prepare，
+                        // 实测首帧从毫秒级变成 26 秒。定时停止的「本集播完」也留给
+                        // adoptQueuedEpisode 记，在这里记会和它一起把集数多减一集。
+                        val queuedNext=queuedVideo!=null && queuedEpisodeIndex==episodeIndex+1
+                        if(queuedNext) {
+                            // 兜一次：万一播放器不肯自己过渡（下一项一直没准备好），3 秒还停在
+                            // ENDED 就手动切 —— 慢一点，但总比停在片尾不动强。
+                            val stuckAt=episodeIndex
+                            main.postDelayed({ if(!isDestroyed && player===p && episodeIndex==stuckAt && p.playbackState==Player.STATE_ENDED) playEpisode(stuckAt+1) },3000)
+                        }
+                        else if(sleepTimer.episodeEnded()) stopForSleep()
                         else if(foreground && requestedAutoplay && !pausedForLifecycle && library.autoNext && episodeIndex<data.episodes.lastIndex) playEpisode(episodeIndex+1)
                         else { requestedAutoplay=false; p.pause(); playbackText.text="本集已结束"; showPanel() }
                     }
                 }
                 override fun onRenderedFirstFrame() {
-                    if(active() && firstFrame) {
-                        firstFrame=false
+                    // 无条件打一行：过渡之后如果视频解码器没被重建，这里就一次也不会来 ——
+                    // 那正是「有声音没画面」的样子，靠 active() 过滤掉就看不出区别了。
+                    android.util.Log.i("HongguoTV","Playback frame event episode=${episodeIndex+1} active=${active()} awaiting=$awaitingFrame state=${p.playbackState} codec=${p.videoFormat?.sampleMimeType}")
+                    if(active() && awaitingFrame) {
+                        awaitingFrame=false
                         android.util.Log.i("HongguoTV","Playback first frame episode=${episodeIndex+1} preloaded=${prefetched!=null} reused=$reuse elapsedMs=${android.os.SystemClock.elapsedRealtime()-playbackStarted}")
                     }
+                }
+                /**
+                 * 队列里的下一集成了当前集。
+                 *
+                 * 有下一集排在队列里的时候，本集播完**不会**走 STATE_ENDED —— ExoPlayer 自己就滑
+                 * 过去了。所以集数、标题、上一集的观看记录、弹幕、计时打点这些平时在 playEpisode
+                 * 里做的事，全要在这里补；漏一样，界面和记录就停在上一集上。
+                 */
+                override fun onMediaItemTransition(item: MediaItem?,reason: Int) {
+                    if(player!==p || generation!=ticket) return
+                    val id=item?.mediaId ?: return
+                    // 队列自己变了（挂进下一集、把看过的移出去）也会走这里，那时当前集没变；
+                    // 而 playEpisode 自己 seek 过去的那次，账在那边已经记过了。
+                    if(id==currentMediaId) return
+                    adoptQueuedEpisode(p,id)
                 }
                 override fun onIsPlayingChanged(playing: Boolean) { if(active()) { if(hud.visibility==View.VISIBLE) showHud(); syncMediaSession() } }
                 override fun onPlaybackParametersChanged(parameters: PlaybackParameters) { if(active()) syncMediaSession() }
@@ -1731,13 +1841,17 @@ class MainActivity: Activity() {
         // 同一条上行，别在播放器自己还没填满缓冲的时候插队（见 PrefetchPolicy.BUFFER_AHEAD_MS）。
         if(!PrefetchPolicy.shouldPrepare(now-readySince,p.bufferedPosition-p.currentPosition)) return
         val id=data.episodes[episodeIndex+1]; val quality=library.maxQuality; val key="$id:$quality"
+        // 已经排进播放器队列了，或者正排在队尾等着挂进去，就别再备一次。
+        if(queuedEpisodeIndex==episodeIndex+1 && queuedVideo!=null) return
         if(preparedNext.isFresh(key) || nextPreparation.job?.isDone==false) return
         // 失败后的重试间隔与次数上限都收进 PrefetchPolicy：原来是写死的 15 秒 / 3 次，
         // 短剧一集两分钟，三次失败就把整集耗光了，那一集切过去只能现场取址，正是观众感觉到的
         // 「等一两秒」。现在 3 秒一次、最多 5 次，一次瞬时空答（签名接口偶发）还能补上。
         if(prefetchAttempts>=PrefetchPolicy.MAX_ATTEMPTS || (prefetchAttempts>0 && now-prefetchAttemptAt<PrefetchPolicy.RETRY_MS) || connectivity.isActiveNetworkMetered || !networkAvailable()) return
         cancelPrefetch(); prefetchAttemptAt=now; prefetchAttempts++
-        prepareEpisode(data.series.id,id,quality,preparedNext,nextPreparation,giveUpOnTimeout=true,window=data.episodes)
+        // 备下一集不再只是「放进槽里等人来取」，而是直接排进播放器队列（见 attachQueuedEpisode）：
+        // 这样本集播完是过渡到下一集，不是重启一个播放器。
+        prepareEpisode(data.series.id,id,quality,preparedNext,nextPreparation,giveUpOnTimeout=true,window=data.episodes,queueTarget=episodeIndex+1)
     }
     /**
      * 提前备好一集：地址、首包、1MB 预热，三样都齐了才算备好。
@@ -1747,7 +1861,7 @@ class MainActivity: Activity() {
      *
      * 备好的东西放在槽里：一次只备一集，备下一集的时候上一集已经被取走了。
      */
-    private fun prepareEpisode(seriesId: String,id: String,quality: Int,slot: PreparedSlot<RemoteVideo>,preparation: Preparation,giveUpOnTimeout: Boolean=false,window: List<String> = emptyList()) {
+    private fun prepareEpisode(seriesId: String,id: String,quality: Int,slot: PreparedSlot<RemoteVideo>,preparation: Preparation,giveUpOnTimeout: Boolean=false,window: List<String> = emptyList(),queueTarget: Int=-1) {
         val key="$id:$quality"
         if(isDestroyed||slot.isFresh(key)) return
         // 同一件事只备一集：已经在备的那份停掉，用户马上要按的这一集更重要。
@@ -1775,8 +1889,17 @@ class MainActivity: Activity() {
                 // 首包和预热都走仓库那个客户端：它的连接池是热的，握手不用重来一遍。
                 // 每集另起一个客户端，看着干净，实则每集都要重新握手一次 CDN。
                 val prepared=scope.run { RemoteVideo(repository.http,info).also { remote=it; it.warm() } }
-                if(slot.complete(ticket,key,prepared)) android.util.Log.i("HongguoTV","Episode prepared key=$key elapsedMs=${android.os.SystemClock.elapsedRealtime()-started}")
-                else { remote?.close(); android.util.Log.i("HongguoTV","Episode preparation dropped key=$key elapsedMs=${android.os.SystemClock.elapsedRealtime()-started}") }
+                if(!slot.complete(ticket,key,prepared)) {
+                    remote?.close(); android.util.Log.i("HongguoTV","Episode preparation dropped key=$key elapsedMs=${android.os.SystemClock.elapsedRealtime()-started}")
+                } else if(queueTarget>=0) {
+                    // 队列模式：这一份不是「等用户按播放来取」，而是立刻挂到播放器队列的末尾。
+                    // 先落进槽、再让主线程取走，图的是槽那套所有权保证 —— 同一份流只可能被一边
+                    // 拿走：要么这次挂进队列，要么用户刚好按了「下一集」，由 playEpisode 拿去放。
+                    android.util.Log.i("HongguoTV","Episode prepared key=$key queued=${queueTarget+1} elapsedMs=${android.os.SystemClock.elapsedRealtime()-started}")
+                    main.post { attachQueuedEpisode(queueTarget,key) }
+                } else {
+                    android.util.Log.i("HongguoTV","Episode prepared key=$key elapsedMs=${android.os.SystemClock.elapsedRealtime()-started}")
+                }
             } catch(e: Exception) {
                 remote?.close()
                 // release 包开了 R8，simpleName 会被混淆成 B0 这种名字，看不出是哪一类失败。
@@ -1791,6 +1914,95 @@ class MainActivity: Activity() {
         }
     }
     private fun networkAvailable(): Boolean = connectivity.getNetworkCapabilities(connectivity.activeNetwork)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)==true
+    /**
+     * 把备好的下一集挂到播放器队列的末尾。
+     *
+     * 走队列而不是等用户按下「下一集」再 setMediaSource，图的是**过渡**而不是重启：本集播完
+     * 时 ExoPlayer 会自己滑到队列里的下一集（onMediaItemTransition），中间不 stop()，解码器
+     * 因此不被 release —— 每次切集那一千二百毫秒里，七百多是重建解码器。
+     *
+     * 队列只留「当前 + 下一集」两项。每一项都抓着一份 [RemoteVideo]，排到底就是几十份流和
+     * 几十兆预热缓冲，电视那点内存经不起这个（见 trimQueue 里的移出）。
+     */
+    private fun attachQueuedEpisode(target: Int,key: String) {
+        // 先认领：用户可能刚刚按了「下一集」，那一份已经被 playEpisode 拿去放了。
+        val prepared=preparedNext.take(key) ?: return
+        val p=player; val data=detail; val id=data?.episodes?.getOrNull(target)
+        // 条件一条都不能松：换过集、换过播放器、已经有一集排着了，这一份就不能再往队列里塞 ——
+        // 塞进去它不会有人关，整条流就漏在那儿了。
+        val usable=p!=null && data!=null && id!=null && !isDestroyed && screen=="player" && !playError &&
+            target==episodeIndex+1 && queuedVideo==null && p.currentMediaItem?.mediaId==currentMediaId && p.mediaItemCount<=1
+        if(!usable) {
+            prepared.close()
+            android.util.Log.i("HongguoTV","Episode queue dropped episode=${target+1}")
+            return
+        }
+        val source=ProgressiveMediaSource.Factory { VideoDataSource(prepared) }
+            .createMediaSource(MediaItem.Builder().setMediaId(id).setUri("hongguotv://episode/$id").setMimeType(MimeTypes.VIDEO_MP4).build())
+        p!!.addMediaSource(source)
+        queuedEpisodeIndex=target; queuedVideo=prepared
+        android.util.Log.i("HongguoTV","Episode queued episode=${target+1} items=${p.mediaItemCount}")
+    }
+    /**
+     * 播放器自己滑到了队列里的下一集，把该记的账补上。
+     *
+     * 队列里有下一集的时候，本集播完**不会**走 STATE_ENDED —— ExoPlayer 自己就滑过去了。
+     * 所以集数、标题、上一集的观看记录、弹幕、计时打点这些平时在 [playEpisode] 里做的事，
+     * 全要在这里补一遍；漏一样，界面和记录就停在上一集上。
+     *
+     * 只在「播放器自己滑过去」时被调用：playEpisode 自己 seek 的那次，currentMediaId 已经
+     * 先更新过了，回调里会认出来并跳过。
+     */
+    private fun adoptQueuedEpisode(p: ExoPlayer,id: String) {
+        val data=detail ?: return
+        val target=queuedEpisodeIndex
+        val stream=queuedVideo
+        if(stream==null || target<0 || data.episodes.getOrNull(target)!=id) return
+        val finishedId=currentMediaId; val finishedMs=episodeDurationMs
+        // 上一集是自己播完的，没经过 STATE_ENDED，这里给它记一条「已看完」。时长用 tick 记下的
+        // 那个 —— 此刻 player.duration 已经是下一集的了。
+        if(finishedId.isNotEmpty() && finishedId!=id) saveProgressOf(finishedId,finishedMs,finishedMs,true)
+        retiredVideo?.close(); retiredVideo=video
+        video=stream; queuedVideo=null; queuedEpisodeIndex=-1; currentMediaId=id
+        episodeIndex=target; group=episodeIndex/20; quality=stream.info.quality
+        // readySince 不能置 0：maybePrefetch 头一行就是「readySince==0 就返回」，置 0 等于
+        // 把这一集的预取整个掐死，播完只能退回重建播放器那条老路。
+        readySince=android.os.SystemClock.elapsedRealtime(); episodeDurationMs=0
+        playbackStarted=android.os.SystemClock.elapsedRealtime(); awaitingReady=true; awaitingFrame=true
+        prefetchAttempts=0; prefetchAttemptAt=0
+        if(playbackFailureEpisode!=episodeIndex) { playbackFailureReason=""; playbackFailureEpisode=-1 }
+        playbackTitle.text="${data.series.title}  ·  第 ${episodeIndex+1} 集"
+        danmakuSession.stop(); danmakuOverlay?.setItems(emptyList())
+        if(library.danmakuEnabled) danmakuSession.start(data.series.id,id,0L,0L)
+        trimQueue(p)
+        android.util.Log.i("HongguoTV","Playback transition episode=${episodeIndex+1} items=${p.mediaItemCount} queued=true state=${p.playbackState} videoTrack=${p.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO)} fmt=${p.videoFormat?.width}x${p.videoFormat?.height}")
+        updatePlaybackText(); syncMediaSession()
+        // 定时停止的「本集播完」原来挂在 STATE_ENDED 上。队列这条路没有 STATE_ENDED，得在这儿
+        // 记这一次 —— 它每集只能叫一次，叫早了会把计数多减一集。
+        if(sleepTimer.episodeEnded()) stopForSleep()
+    }
+    /**
+     * 把已经看过的那一项移出队列。
+     *
+     * 队列里每一项都抓着一份 [RemoteVideo]，不收拾的话整条队列会越排越长，几十集下来就是几十份
+     * 流和几十兆预热缓冲。推迟一次执行，是因为现在多半正站在播放器自己的回调里，不该在那里
+     * 改它的播放列表。
+     */
+    private fun trimQueue(p: ExoPlayer) {
+        main.post { if(!isDestroyed && player===p && p.mediaItemCount>1 && p.currentMediaItemIndex>0) p.removeMediaItem(0) }
+    }
+    /**
+     * 丢掉队列里的下一集，连同那份待回收的旧流。
+     *
+     * 换到别的集、播放器重建、或者退出播放页时叫它。队列里那一集的 MediaSource 跟着
+     * clearMediaItems / release 一起没了，但 [RemoteVideo] 是我们自己的，得自己关。
+     */
+    private fun clearQueue() {
+        queuedEpisodeIndex=-1
+        val queued=queuedVideo; queuedVideo=null; queued?.close()
+        val retired=retiredVideo; retiredVideo=null; retired?.close()
+    }
+
     private fun currentPosition(): Long = pendingSeek ?: player?.currentPosition?.takeIf { playbackReady } ?: startPosition
     private fun cancelRecovery() { main.removeCallbacks(retryRunnable); retryPending=false; autoRecovery=false }
     /**
@@ -2108,6 +2320,18 @@ class MainActivity: Activity() {
         // 会偶发解析不到（报「Unresolved reference 'WatchProgress'」，而那个符号就在眼前）。
         library.save(BackupProgress(data.series,data.episodes[episodeIndex],episodeIndex,p.currentPosition.coerceAtLeast(0),p.duration.coerceAtLeast(0),completed || p.playbackState==Player.STATE_ENDED,System.currentTimeMillis()))
     }
+    /**
+     * 给指定的某一集记一条观看记录。
+     *
+     * [saveProgress] 记的永远是「现在这一集」，可队列过渡的那一刻，「刚播完的上一集」已经不在
+     * 现在这一集上了 —— 而它恰恰是最该记下来的那一条。
+     */
+    private fun saveProgressOf(id: String,position: Long,duration: Long,completed: Boolean) {
+        val data=detail ?: return
+        val index=data.episodes.indexOf(id)
+        if(index<0) return
+        library.save(BackupProgress(data.series,id,index,position.coerceAtLeast(0),duration.coerceAtLeast(0),completed,System.currentTimeMillis()))
+    }
     private fun releasePlayer() {
         touchController?.detach()
         cancelRecovery(); cancelPrefetch(); mediaSession.deactivate(); tvTools.close()
@@ -2116,7 +2340,7 @@ class MainActivity: Activity() {
         speedDialog?.dismiss(); speedDialog=null
         main.removeCallbacks(hideHud); main.removeCallbacks(seekRunnable); pendingSeek=null
         playerListener?.let { player?.removeListener(it) }; playerListener=null
-        video?.close(); video=null; playerView?.player=null; playerView=null; player?.release(); player=null; playbackReady=false; transportPlay=null; sleepButton=null
+        video?.close(); video=null; clearQueue(); playerView?.player=null; playerView=null; player?.release(); player=null; playbackReady=false; transportPlay=null; sleepButton=null
         // 弹幕也要停：不然它会接着按上一集的位置往下画，而画面已经不是那一集了。
         danmakuSession.stop(); danmakuOverlay?.stop(); danmakuOverlay=null
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
