@@ -2,7 +2,6 @@
 package com.hongguotv.core
 
 import java.io.IOException
-import java.math.BigInteger
 
 object MediaCrypto {
     data class Sample(val start: Long, val end: Long, val iv: ByteArray, val encryptedOffset: Long = 0)
@@ -159,7 +158,16 @@ object MediaCrypto {
         if(timescale<=0L||duration<=0L) return null
         return duration*1000L/timescale
     }
-    fun decrypt(data: ByteArray,start: Long,key: ByteArray?,prepared: Prepared): ByteArray {
+    fun decrypt(data: ByteArray,start: Long,key: ByteArray?,prepared: Prepared): ByteArray =
+        decrypt(data,start,key,prepared,null as AesCtrSession?)
+    /**
+     * Same decryption, with an optional reusable [AesCtrSession].
+     *
+     * A chunk holds dozens of samples and each one used to build its own `Cipher` through
+     * [aes]. Passing a session in lets every sample share one instance; the overload without
+     * it keeps the old behaviour for callers that decrypt a single buffer.
+     */
+    internal fun decrypt(data: ByteArray,start: Long,key: ByteArray?,prepared: Prepared,session: AesCtrSession?): ByteArray {
         require(start>=0)
         val result=data.copyOf(); val end=start+data.size
         if(start<prepared.header.size) prepared.header.copyInto(result,0,start.toInt(),minOf(end,prepared.header.size.toLong()).toInt())
@@ -171,11 +179,32 @@ object MediaCrypto {
             val sample=samples[i]; if(sample.start>=end) break
             val begin=maxOf(start,sample.start); val stop=minOf(end,sample.end); if(begin>=stop) continue
             val relative=begin-sample.start+sample.encryptedOffset; val skip=(relative%16).toInt()
-            val counter=(BigInteger(1,sample.iv)+BigInteger.valueOf(relative/16)).and(BigInteger.ONE.shiftLeft(128)-BigInteger.ONE).toByteArray()
-            val iv=ByteArray(16); counter.copyInto(iv,maxOf(0,16-counter.size),maxOf(0,counter.size-16),counter.size)
-            val decrypted=aes("CTR",key,iv,ByteArray(skip)+result.copyOfRange((begin-start).toInt(),(stop-start).toInt()))
+            val iv=counterIv(sample.iv,relative/16)
+            val payload=ByteArray(skip)+result.copyOfRange((begin-start).toInt(),(stop-start).toInt())
+            val decrypted=if(session!=null) session.decrypt(key,iv,payload) else aes("CTR",key,iv,payload)
             decrypted.copyInto(result,(begin-start).toInt(),skip)
         }
         return result
+    }
+    /**
+     * The counter block [blocks] blocks into a sample, as a 128-bit big-endian addition mod 2^128.
+     *
+     * This used to be `BigInteger(1, iv) + BigInteger.valueOf(blocks)` masked to 128 bits. The
+     * samples of one chunk are decrypted back to back on the loader thread, and on the TV's CPU
+     * the allocation plus arbitrary-precision addition costs more than the AES round it feeds.
+     * The value never leaves the sample's own range, so a byte-wise carry is exact.
+     */
+    private fun counterIv(base: ByteArray,blocks: Long): ByteArray {
+        // BigInteger treats the array as an unsigned number, so a longer input keeps its low
+        // 128 bits - the same bytes copyOfRange takes here.
+        val iv=if(base.size>=16) base.copyOfRange(base.size-16,base.size) else base.copyOf(16)
+        var carry=blocks; var i=iv.size-1
+        while(i>=0 && carry!=0L) {
+            val sum=(iv[i].u().toLong())+(carry and 0xFF)
+            iv[i]=sum.toByte()
+            carry=(carry ushr 8)+(sum ushr 8)
+            i--
+        }
+        return iv
     }
 }

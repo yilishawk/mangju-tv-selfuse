@@ -48,6 +48,30 @@ internal fun sm3(value: ByteArray): ByteArray = SM3Digest().let { d -> d.update(
 internal fun aes(mode: String, key: ByteArray, iv: ByteArray, data: ByteArray): ByteArray = Cipher.getInstance("AES/$mode/NoPadding").run {
     init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv)); doFinal(data)
 }
+/**
+ * One AES-CTR decryptor reused across the many samples of a single read.
+ *
+ * An episode is stored as a few dozen encrypted samples inside one 512 KiB chunk, and
+ * [aes] builds a fresh [Cipher] for every one of them. `Cipher.getInstance` walks the
+ * provider list and instantiates a new engine each time - measured on the TV this is the
+ * dominant cost of a chunk, far above the AES rounds themselves, because the box's CPU is
+ * slow enough that the fixed cost is no longer noise.
+ *
+ * A [Cipher] keeps its algorithm after `init`, so one instance can serve every sample: only
+ * the IV changes, and `init` is far cheaper than `getInstance`. Instances are not thread
+ * safe, so this is owned by the single loader thread that calls [RemoteVideo.read].
+ */
+internal class AesCtrSession {
+    private val cipher=Cipher.getInstance("AES/CTR/NoPadding")
+    private var spec: SecretKeySpec?=null
+    private var keyBytes: ByteArray?=null
+    fun decrypt(key: ByteArray,iv: ByteArray,data: ByteArray): ByteArray {
+        val cached=spec
+        val use=if(cached!=null && keyBytes.contentEquals(key)) cached else SecretKeySpec(key,"AES").also { spec=it; keyBytes=key.copyOf() }
+        cipher.init(Cipher.DECRYPT_MODE,use,IvParameterSpec(iv))
+        return cipher.doFinal(data)
+    }
+}
 internal fun xor(a: ByteArray, b: ByteArray) = ByteArray(a.size) { (a[it].u() xor b[it % b.size].u()).toByte() }
 internal fun rol(v: Int, n: Int) = Integer.rotateLeft(v, n)
 internal fun ror(v: Int, n: Int) = Integer.rotateRight(v, n)

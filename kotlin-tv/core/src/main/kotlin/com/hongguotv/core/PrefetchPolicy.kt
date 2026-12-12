@@ -26,6 +26,13 @@ object PrefetchPolicy {
      *
      * A link that never gets there cannot afford the megabyte either, so nothing is prepared -
      * which is the honest answer for that link rather than a reason to interrupt the episode.
+     *
+     * 2026-12-11: left at 15 s on purpose. The earlier idea was to lower it to 10 s, on the
+     * theory that the check sat exactly on the player's minimum buffer and therefore sometimes
+     * never passed. The logs disproved it: the preparation did run (there are "Episode
+     * preparation failed" lines), so the gate was open; what failed was the address lookup
+     * itself. Lowering the gate would have broken the alignment this constant exists for, and
+     * LowEndPlaybackTest guards it. The retry cadence was the real defect - see [RETRY_MS].
      */
     const val BUFFER_AHEAD_MS = 15_000L
 
@@ -59,6 +66,27 @@ object PrefetchPolicy {
      * the life of the resource, not the life of the address.
      */
     const val TTL_MS = 10 * 60_000L
+
+    /**
+     * How long to wait before trying the same preparation again after it failed.
+     *
+     * 2026-12-11: was a hard-coded 15 s in the caller. A short-drama episode runs about two
+     * minutes, so three failures spaced fifteen seconds apart could spend the whole episode
+     * without a usable preparation - and every automatic episode change then had to fetch the
+     * address live, which is exactly the one-to-two second wait the viewer notices. Three
+     * seconds is long enough for a transient refusal (an empty signed answer) to clear and
+     * short enough that several attempts still fit inside one episode.
+     */
+    const val RETRY_MS = 3_000L
+
+    /**
+     * How many times one episode's preparation may be attempted.
+     *
+     * With [RETRY_MS] at three seconds, five attempts span about fifteen seconds of the episode,
+     * so a preparation that keeps failing is still retried while there is time left to use it,
+     * and a link that truly cannot prepare is not asked forever.
+     */
+    const val MAX_ATTEMPTS = 5
 
     /**
      * Whether the next episode may be prepared now.

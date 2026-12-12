@@ -1685,7 +1685,11 @@ class MainActivity: Activity() {
             }
             playerListener=listener; p.addListener(listener)
             val source=ProgressiveMediaSource.Factory { VideoDataSource(remote) }.createMediaSource(MediaItem.Builder().setMediaId(requestedId).setUri("hongguotv://episode/$requestedId").setMimeType(MimeTypes.VIDEO_MP4).build())
-            p.setMediaSource(source); p.seekTo(position.coerceAtLeast(0)); p.prepare(); p.playWhenReady=foreground && requestedAutoplay && !pausedForLifecycle && episodePanel==null
+            p.setMediaSource(source); p.seekTo(position.coerceAtLeast(0))
+            // 起点单独打一行：和 VideoDataSource 的 open / first read、以及下面的 ready 一起，
+            // 才能把「等 1.2 秒」拆成调度延迟、解密、解码器初始化三段。
+            android.util.Log.i("HongguoTV","Playback prepare begin episode=${episodeIndex+1} elapsedMs=${android.os.SystemClock.elapsedRealtime()-playbackStarted}")
+            p.prepare(); p.playWhenReady=foreground && requestedAutoplay && !pausedForLifecycle && episodePanel==null
             // 这一集的弹幕。切集时也走这里：session 一开始就会把上一集的弹幕撤掉。
             // 从当前进度开始问：续播时播放器已经在中间了，还从第 0 秒问起，弹幕会晚到几分钟。
             if(library.danmakuEnabled) danmakuSession.start(data.series.id,requestedId,0L,position.coerceAtLeast(0L))
@@ -1728,7 +1732,10 @@ class MainActivity: Activity() {
         if(!PrefetchPolicy.shouldPrepare(now-readySince,p.bufferedPosition-p.currentPosition)) return
         val id=data.episodes[episodeIndex+1]; val quality=library.maxQuality; val key="$id:$quality"
         if(preparedNext.isFresh(key) || nextPreparation.job?.isDone==false) return
-        if(prefetchAttempts>=3 || (prefetchAttempts>0 && now-prefetchAttemptAt<15_000) || connectivity.isActiveNetworkMetered || !networkAvailable()) return
+        // 失败后的重试间隔与次数上限都收进 PrefetchPolicy：原来是写死的 15 秒 / 3 次，
+        // 短剧一集两分钟，三次失败就把整集耗光了，那一集切过去只能现场取址，正是观众感觉到的
+        // 「等一两秒」。现在 3 秒一次、最多 5 次，一次瞬时空答（签名接口偶发）还能补上。
+        if(prefetchAttempts>=PrefetchPolicy.MAX_ATTEMPTS || (prefetchAttempts>0 && now-prefetchAttemptAt<PrefetchPolicy.RETRY_MS) || connectivity.isActiveNetworkMetered || !networkAvailable()) return
         cancelPrefetch(); prefetchAttemptAt=now; prefetchAttempts++
         prepareEpisode(data.series.id,id,quality,preparedNext,nextPreparation,giveUpOnTimeout=true,window=data.episodes)
     }
@@ -1753,7 +1760,7 @@ class MainActivity: Activity() {
         // 准备有自己的期限。不能拿客户端的超时来当这个期限 —— 那套超时之后要陪着整集播放。
         val watchdog=Runnable {
             // 超了预算就是这条链路掏不出这 1MB，别再拿本集的带宽试第二次第三次。
-            if(giveUpOnTimeout) prefetchAttempts=3
+            if(giveUpOnTimeout) prefetchAttempts=PrefetchPolicy.MAX_ATTEMPTS
             scope.cancel()
         }
         preparation.watchdog=watchdog
@@ -1772,7 +1779,10 @@ class MainActivity: Activity() {
                 else { remote?.close(); android.util.Log.i("HongguoTV","Episode preparation dropped key=$key elapsedMs=${android.os.SystemClock.elapsedRealtime()-started}") }
             } catch(e: Exception) {
                 remote?.close()
-                if(e !is CancelledException) android.util.Log.i("HongguoTV","Episode preparation failed key=$key elapsedMs=${android.os.SystemClock.elapsedRealtime()-started} ${e.javaClass.simpleName}")
+                // release 包开了 R8，simpleName 会被混淆成 B0 这种名字，看不出是哪一类失败。
+                // message 是字符串不会被混淆，所以把它一起打出来 —— 下次「预取失败」就能直接读到
+                // 是「地址暂不可用」还是「只取到试看片段」，不用再猜。
+                if(e !is CancelledException) android.util.Log.i("HongguoTV","Episode preparation failed key=$key elapsedMs=${android.os.SystemClock.elapsedRealtime()-started} ${e.javaClass.simpleName} msg=${e.message}")
             }
             finally {
                 main.removeCallbacks(watchdog)
@@ -1839,7 +1849,7 @@ class MainActivity: Activity() {
             addButton(controls,"停止自动重试") { cancelRecovery(); playbackText.text=withFailureReason("自动重试已停止，观看位置已保留。") }
             autoRecovery=true; scheduleRecovery()
         }
-        android.util.Log.w("HongguoTV","Playback failure: ${problem.javaClass.simpleName}"+(if(problem is PlaybackException) " code=${problem.errorCodeName}" else ""))
+        android.util.Log.w("HongguoTV","Playback failure: ${problem.javaClass.simpleName}"+(if(problem is PlaybackException) " code=${problem.errorCodeName}" else "")+" msg=${problem.message}")
     }
     /**
      * 起播/切集期间的提示：底部 HUD 留在屏幕上，替掉播放器自带的那个居中缓冲圈。

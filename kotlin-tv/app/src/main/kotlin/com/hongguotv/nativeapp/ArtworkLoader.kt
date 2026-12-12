@@ -7,6 +7,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Rect
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.LruCache
@@ -60,6 +61,39 @@ class ArtworkLoader(context: Context) {
         const val PRIORITY_PREFETCH = 2
         private const val MAX_PENDING = 24
         private const val MAX_BYTES = 4 * 1024 * 1024
+
+        /**
+         * 站方详情接口的 `series_cover` 长这样（真实抓包）：
+         *
+         *   https://p3-reading-sign.fqnovelpic.com/novel-pic/<md5>~tplv-81nmtwyey9-superreso-aifit:400:0.heic?lk3s=…&x-expires=…&x-signature=…
+         *
+         * 注意后缀是 **.heic**。HEIC 解码器是 API 28 才进 BitmapFactory 的，所以在 API 23
+         * 的电视上 decodeByteArray 直接返回 null —— 而 [fetch] 里的异常一律吞掉，于是
+         * 表现就是「手机有图、电视空白」，且日志里一个字都没有。
+         */
+        private val HEIC_COVER = Regex(
+            "^https://(p\\d+)-reading-sign\\.fqnovelpic\\.com/(.+?)~tplv-[^?]*\\.heic(?:\\?.*)?$",
+            RegexOption.IGNORE_CASE
+        )
+    }
+
+    /**
+     * 把解不出来的 HEIC 封面换成同一个图片对象的 JPEG 版本。
+     *
+     * 规则不是猜的：网页版对同一个 object 用的就是
+     * `p6-novel.byteimg.com/novel-pic/<同一个 md5>~tplv-shrink:640:0.image`（实测返回
+     * image/jpeg、JFIF 文件头），网页版 28 张封面全是这个形式。
+     *
+     * 签名域名上的 x-signature 绑死整条路径（含模板）—— 只把 .heic 改成 .image 会 403，
+     * 所以换模板必须连域名一起换，并丢掉签名参数。
+     *
+     * API 28 及以上原样返回：那里 HEIC 能解，而且 HEIC 比 JPEG 小得多（41KB vs 138KB）。
+     */
+    private fun portableCover(url: String): String {
+        if (Build.VERSION.SDK_INT >= 28) return url
+        return HEIC_COVER.replace(url) { match ->
+            "https://${match.groupValues[1]}-novel.byteimg.com/${match.groupValues[2]}~tplv-shrink:640:0.image"
+        }
     }
 
     private data class Key(val url: String, val width: Int, val height: Int)
@@ -107,8 +141,10 @@ class ArtworkLoader(context: Context) {
     /** Size defaults to the laid-out content bounds, including the detail page's portrait artwork. */
     fun load(view: ImageView, url: String, priority: Int = PRIORITY_VISIBLE, widthPx: Int = 0, heightPx: Int = 0) {
         if (closed) return
+        // 在入口就换掉：缓存 key、磁盘缓存、实际请求全都用换过的那条，存量记录无需迁移。
+        val target = portableCover(url)
         val previous = bindings[view]
-        if (previous != null && previous.owner == owner && previous.url == url && previous.width == widthPx && previous.height == heightPx) {
+        if (previous != null && previous.owner == owner && previous.url == target && previous.width == widthPx && previous.height == heightPx) {
             previous.priority = priority.coerceIn(PRIORITY_FOCUSED, PRIORITY_PREFETCH)
             previous.failed = null
             request(previous)
@@ -116,8 +152,8 @@ class ArtworkLoader(context: Context) {
         }
         if (previous != null) unbind(previous)
         view.setImageDrawable(null)
-        if (url.isBlank()) return
-        val binding = Binding(view, owner, url, priority.coerceIn(PRIORITY_FOCUSED, PRIORITY_PREFETCH), widthPx, heightPx)
+        if (target.isBlank()) return
+        val binding = Binding(view, owner, target, priority.coerceIn(PRIORITY_FOCUSED, PRIORITY_PREFETCH), widthPx, heightPx)
         binding.layout = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> request(binding) }
         binding.attach = object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: View) { request(binding) }

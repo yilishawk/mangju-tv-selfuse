@@ -21,6 +21,13 @@ class RemoteVideo(private val http: OkHttpClient, val info: StreamInfo): Closeab
      */
     @Volatile var total: Long=0; private set
     private lateinit var prepared: MediaCrypto.Prepared
+    /**
+     * Shared by every sample of every read.
+     *
+     * One chunk carries dozens of samples and each used to build its own AES engine. The
+     * player reads from a single loader thread, which is the guarantee this instance needs.
+     */
+    private val crypto=AesCtrSession()
     @Volatile private var prefix=byteArrayOf()
     /** True once the index has been read and the stream can be decrypted. */
     @Volatile private var ready=false
@@ -134,7 +141,7 @@ class RemoteVideo(private val http: OkHttpClient, val info: StreamInfo): Closeab
         val available=(minOf(end,cached.size.toLong())-start).coerceAtLeast(0).toInt()
         val first=if(available>0) cached.copyOfRange(start.toInt(),start.toInt()+available) else byteArrayOf()
         val raw=if(start+available<end) first+range(start+available,end-1).bytes else first
-        return MediaCrypto.decrypt(raw,start,info.key,prepared)
+        return MediaCrypto.decrypt(raw,start,info.key,prepared,crypto)
     }
     override fun close() { synchronized(calls) { closed=true; calls.toList().forEach { it.cancel() }; calls.clear() } }
     private companion object {
